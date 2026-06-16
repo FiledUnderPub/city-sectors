@@ -1,0 +1,331 @@
+---
+title: "Filed Under: city sectors"
+output: html_notebook
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(scales)
+library(rstatix)
+```
+
+```{css, echo=FALSE}
+table { background-color: white; color: #282828; }
+th    { background-color: white; color: #282828; }
+td    { background-color: white; color: #282828; }
+```
+
+
+## Data
+
+Bureau of Labor Statistics, Quarterly Census of Employment and Wages (QCEW).
+Downloaded June 2026. Annual data by county, 2016–2024.
+
+> U.S. Bureau of Labor Statistics. Quarterly Census of Employment and Wages.
+> https://www.bls.gov/cew/
+> Accessed June 2026.
+
+Data covers private-sector employment by 2-digit NAICS sector at the county level, pre-filtered to 10 counties across 2016–2024. The analysis dataset is in `data/qcew.csv`; `data-prep.R` documents how it was derived from the BLS source files.
+
+Key variables:
+- `area_fips` — 5-digit county FIPS code
+- `city` — city label for the county
+- `industry_code` — 2-digit NAICS sector code
+- `industry_title` — sector name
+- `year` — year
+- `annual_avg_emplvl` — annual average employment level (private sector only)
+
+```{r load-data, message=FALSE}
+qcew_cities <- read_csv("data/qcew.csv", show_col_types = FALSE,
+                         col_types = cols(area_fips     = col_character(),
+                                          industry_code = col_character()))
+
+cat(sprintf("QCEW loaded: %d rows across %d years, %d counties\n",
+            nrow(qcew_cities), n_distinct(qcew_cities$year),
+            n_distinct(qcew_cities$area_fips)))
+```
+
+
+## Counties of interest
+
+Cities tracked:
+ - San Diego CA (06073)
+ - Los Angeles CA (06037)
+ - San Jose / Santa Clara CA (06085)
+ - Chicago / Cook IL (17031)
+ - New York / Manhattan (36061)
+ - Houston / Harris TX (48201)
+ - Phoenix / Maricopa AZ (04013)
+ - Philadelphia PA (42101)
+ - San Antonio / Bexar TX (48029)
+ - Dallas TX (48113)
+
+
+## Industry composition
+
+```{r industry-lookup}
+industry_sectors <- qcew_cities %>%
+  filter(str_length(industry_code) == 2) %>%
+  distinct(industry_code) %>%
+  pull(industry_code)
+
+sector_descriptions <- qcew_cities %>%
+  filter(industry_code %in% industry_sectors, industry_code != "10") %>%
+  distinct(industry_code, industry_title) %>%
+  slice_max(str_length(industry_title), n = 1, by = industry_code, with_ties = FALSE)
+
+sector_descriptions %>% knitr::kable()
+```
+
+
+
+```{r sectors}
+# Get totals
+city_employ_totals <- qcew_cities %>%
+  filter(industry_code == "10" &
+           !is.na(annual_avg_emplvl) &
+           annual_avg_emplvl > 0) %>%
+  group_by(year, city) %>%
+  summarise(annual_avg_emplvl = max(annual_avg_emplvl, na.rm = TRUE), .groups = "drop")
+
+# Percentages by industry
+city_employ_levels <- qcew_cities %>% 
+  filter(industry_code %in% industry_sectors &
+           industry_code != "10" &
+           industry_code != "99" &
+           !is.na(annual_avg_emplvl) &
+           annual_avg_emplvl > 0) %>% 
+  group_by(year, city) %>% 
+  select(year, city, industry_code, industry_title, annual_avg_emplvl) %>% 
+  arrange(year, city, desc(annual_avg_emplvl)) %>% 
+  left_join(., city_employ_totals, join_by(year, city), suffix = c("_sector", "_city")) %>% 
+  mutate(pct_annual_emplvl = signif((annual_avg_emplvl_sector / annual_avg_emplvl_city)*100, 2)) %>% 
+  ungroup()
+
+# baseline Level at 2016
+city_employ_levels_bl <- city_employ_levels %>% 
+  filter(year == 2016) %>% 
+  group_by(city, industry_code) %>% 
+  mutate(bl_pct = min(pct_annual_emplvl, na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  select(city, industry_code, bl_pct)
+
+# Fold Changes
+city_employ_levels <- city_employ_levels %>% 
+  left_join(., city_employ_levels_bl,  join_by(city, industry_code)) %>% 
+  group_by(city, industry_code) %>% 
+  arrange(year, city, industry_code) %>%  
+  mutate(fold_change_bl = ((pct_annual_emplvl/bl_pct)-1))
+
+
+```
+
+Find the industry within each region that had the greatest average change from baseline over the nine years. 
+```{r top changes}
+city_employ_levels_changes <- city_employ_levels %>%
+  filter(year > 2016) %>%
+  group_by(city, industry_code) %>%
+  rstatix::get_summary_stats(fold_change_bl, type = "mean_sd")
+
+
+top_changes <- city_employ_levels_changes %>%
+  left_join(
+    city_employ_levels %>%
+      group_by(city, industry_code) %>%
+      summarise(mean_employ = mean(annual_avg_emplvl_sector, na.rm = TRUE), .groups = "drop"),
+    by = c("city", "industry_code")
+  ) %>%
+  group_by(city) %>%
+  arrange(desc(mean_employ), .by_group = TRUE) %>%
+  slice_max(abs(mean), n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+top_changes <- top_changes %>% 
+  left_join(., city_employ_levels %>% select(year, city, industry_code, industry_title, annual_avg_emplvl_sector, annual_avg_emplvl_city, pct_annual_emplvl, bl_pct, fold_change_bl),
+            join_by(city, industry_code))
+
+plot_df <- top_changes %>%
+  mutate(plot_label = str_remove(industry_title, "NAICS [0-9][0-9] ")) %>%
+  mutate(plot_label = str_replace(plot_label, " and ", "\n and ")) %>% 
+  mutate(direction = case_when(mean < 0 ~ "decrease", 
+                               mean > 0 ~ "increase", 
+                               .default = NA))
+
+```
+
+
+Plot the most changed industry by city
+```{r plot, fig.width=12, fig.height=12}
+industry_plot <- ggplot(plot_df, 
+       aes(year, fold_change_bl, group = industry_code)) + 
+  geom_hline(yintercept = 0, color = "grey", linewidth = 0.25) +
+  geom_area(aes(color = direction, fill = direction), na.rm = TRUE, outline.type = "full", show.legend = FALSE) + 
+  geom_line(color = "#ECECEC", na.rm = TRUE, linewidth = 1, show.legend = FALSE) +
+  geom_point(aes(fill = direction), shape = 21, size = 2.5, color = "white", stroke = 0.75, show.legend = FALSE) + 
+  geom_label(aes(label = plot_label, x = 2020, y = Inf), hjust = 0.5, vjust = 1.2, size = 2.5, fontface = "italic") +
+  facet_wrap(~city, nrow = 2) +
+  scale_fill_manual(values = c("#69279b", "#007bc6")) +
+  scale_color_manual(values = c("#69279b", "#007bc6")) +
+  scale_x_continuous(limits = c(2016, 2024), breaks = c(2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)) +
+  ylab("Fold Change") + 
+  xlab("Year") + 
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, size = 10))
+
+industry_plot
+```
+
+
+## Statistical tests
+
+```{r normality-check, message=FALSE, warning=FALSE}
+# Exclude 2016 — fold_change_bl = 0 for all industries by construction (reference year)
+stat_data <- city_employ_levels %>%
+  filter(year > 2016, !is.na(fold_change_bl)) %>%
+  ungroup()
+
+# Shapiro-Wilk per industry × city (n = 8 per group: 2017–2024)
+# tryCatch handles groups where all values are identical (test undefined)
+normality_results <- stat_data %>%
+  group_by(industry_code, city) %>%
+  summarise(
+    shapiro_p = tryCatch(
+      shapiro.test(fold_change_bl)$p.value,
+      error = function(e) NA_real_
+    ),
+    .groups = "drop"
+  )
+
+normality_summary <- normality_results %>%
+  group_by(industry_code) %>%
+  summarise(
+    n_cities       = n(),
+    n_non_normal   = sum(shapiro_p < 0.05, na.rm = TRUE),
+    pct_non_normal = round(100 * n_non_normal / n_cities, 1),
+    .groups = "drop"
+  ) %>%
+  left_join(sector_descriptions, by = "industry_code")
+
+normality_summary %>%
+  select(industry_code, industry_title, n_cities, n_non_normal, pct_non_normal) %>%
+  knitr::kable(col.names = c("NAICS", "Industry", "Cities (n)", "Non-normal (n)", "Non-normal (%)"))
+```
+
+```{r variance-check, message=FALSE, warning=FALSE}
+# Levene's test for equality of variance across cities, per industry
+variance_results <- stat_data %>%
+  group_by(industry_code) %>%
+  rstatix::levene_test(fold_change_bl ~ city) %>%
+  left_join(sector_descriptions, by = "industry_code")
+
+variance_results %>%
+  select(industry_code, industry_title, statistic, p) %>%
+  knitr::kable(digits = 3, col.names = c("NAICS", "Industry", "F", "p"))
+```
+
+```{r main-test, message=FALSE, warning=FALSE}
+# Decision rule:
+#   <20% of groups non-normal AND Levene's non-significant in all industries → ANOVA + Tukey
+#   Otherwise → Kruskal-Wallis + Dunn (BH correction)
+pct_non_normal_overall <- mean(normality_summary$pct_non_normal)
+variance_ok            <- all(variance_results$p > 0.05)
+use_parametric         <- pct_non_normal_overall < 20 && variance_ok
+
+cat(sprintf("Mean %% non-normal groups: %.1f%%\n", pct_non_normal_overall))
+cat(sprintf("Variance homogeneous across all industries: %s\n", ifelse(variance_ok, "yes", "no")))
+cat(sprintf("Test selected: %s\n\n",
+            ifelse(use_parametric,
+                   "One-way ANOVA + Tukey HSD",
+                   "Kruskal-Wallis + Dunn (BH)")))
+
+if (use_parametric) {
+
+  primary_results <- stat_data %>%
+    group_by(industry_code) %>%
+    rstatix::anova_test(fold_change_bl ~ city) %>%
+    filter(Effect == "city") %>%
+    select(industry_code, DFn, DFd, F, p) %>%
+    mutate(p.adj = p.adjust(p, method = "BH")) %>%
+    left_join(sector_descriptions, by = "industry_code") %>%
+    select(industry_code, industry_title, DFn, DFd, F, p, p.adj) %>%
+    arrange(p.adj)
+
+  print(knitr::kable(primary_results, digits = 3,
+                     col.names = c("NAICS", "Industry", "DFn", "DFd", "F", "p", "p.adj (BH)")))
+
+} else {
+
+  primary_results <- stat_data %>%
+    group_by(industry_code) %>%
+    rstatix::kruskal_test(fold_change_bl ~ city) %>%
+    select(industry_code, n, statistic, df, p) %>%
+    mutate(p.adj = p.adjust(p, method = "BH")) %>%
+    left_join(sector_descriptions, by = "industry_code") %>%
+    select(industry_code, industry_title, n, statistic, df, p, p.adj) %>%
+    arrange(p.adj)
+
+  print(knitr::kable(primary_results, digits = 3,
+                     col.names = c("NAICS", "Industry", "n", "H", "df", "p", "p.adj (BH)")))
+
+}
+```
+
+```{r posthoc-test, message=FALSE, warning=FALSE}
+sig_industries <- primary_results %>% filter(p.adj < 0.05) %>% pull(industry_code)
+
+if (length(sig_industries) == 0) {
+  cat("No industries reached significance after BH correction.\n")
+
+} else if (use_parametric) {
+
+  stat_data %>%
+    filter(industry_code %in% sig_industries) %>%
+    group_by(industry_code) %>%
+    rstatix::tukey_hsd(fold_change_bl ~ city) %>%
+    filter(p.adj < 0.05) %>%
+    left_join(sector_descriptions, by = "industry_code") %>%
+    pivot_longer(cols = c(group1, group2), names_to = NULL, values_to = "city") %>%
+    group_by(city) %>%
+    slice_min(p.adj, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    select(city, industry_code, industry_title, estimate, p.adj) %>%
+    arrange(p.adj) %>%
+    knitr::kable(digits = 3,
+                 col.names = c("City", "NAICS", "Industry", "Estimate", "p.adj (Tukey)"))
+
+} else {
+
+  stat_data %>%
+    filter(industry_code %in% sig_industries) %>%
+    group_by(industry_code) %>%
+    rstatix::dunn_test(fold_change_bl ~ city, p.adjust.method = "BH") %>%
+    filter(p.adj < 0.05) %>%
+    left_join(sector_descriptions, by = "industry_code") %>%
+    pivot_longer(cols = c(group1, group2), names_to = NULL, values_to = "city") %>%
+    group_by(city) %>%
+    slice_min(p.adj, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    select(city, industry_code, industry_title, statistic, p.adj) %>%
+    arrange(p.adj) %>%
+    knitr::kable(digits = 3,
+                 col.names = c("City", "NAICS", "Industry", "Z", "p.adj (Dunn-BH)"))
+
+}
+```
+
+
+## Finding
+
+Most industries haven't more than doubled or zeroed out their employment share over the nine-year period from 2016 to 2024.
+Four cities saw a decline in Mining and gas extraction; two cities saw growth in agriculture.
+
+
+## Observations
+
+After declining for three years, San Antonio's Utilities industry more than doubled its employment share relative to the other cities in this set. The clearest other exception is a surge in management of companies and enterprises in San Jose, 2023–2024.
+
+The industry that shifted most within a city is not always the industry where that city diverges most from its peers.
+
+---
+
+*Filed Under. Observed in the wild.*
